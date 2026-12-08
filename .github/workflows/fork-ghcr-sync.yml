@@ -1,0 +1,147 @@
+name: Sync Upstream and Publish Fork GHCR Image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/fork-ghcr-sync.yml'
+  schedule:
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if revision tag already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fork-ghcr-sync
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream main with feature/passkey
+        id: merge
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/ZeroDeng01/sublinkPro.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/ZeroDeng01/sublinkPro.git
+          git fetch --no-tags upstream main
+          git fetch --no-tags origin feature/passkey
+
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          PASSKEY_SHA=$(git rev-parse origin/feature/passkey)
+
+          git checkout --detach "$UPSTREAM_SHA"
+          if [ -f models/user_passkey.go ]; then
+            echo "Upstream main already includes Passkey support; building upstream main directly."
+            COMBINED_TAG="${UPSTREAM_SHA:0:12}"
+          else
+            echo "Merging origin/feature/passkey (${PASSKEY_SHA:0:12}) onto upstream/main (${UPSTREAM_SHA:0:12})..."
+            git -c user.name="github-actions[bot]" \
+                -c user.email="github-actions[bot]@users.noreply.github.com" \
+                merge --no-edit "$PASSKEY_SHA"
+            COMBINED_TAG="${UPSTREAM_SHA:0:12}-${PASSKEY_SHA:0:12}"
+          fi
+
+          echo "combined_tag=${COMBINED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "passkey_sha=${PASSKEY_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether revision is already published
+        id: check
+        env:
+          IMAGE: ghcr.io/hyphen-h/sublinkpro
+          COMBINED_TAG: ${{ steps.merge.outputs.combined_tag }}
+          FORCE_BUILD: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE_BUILD}" = "true" ]; then
+            echo "Force rebuild requested."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if docker manifest inspect "${IMAGE}:rev-${COMBINED_TAG}" >/dev/null 2>&1; then
+            echo "Image ${IMAGE}:rev-${COMBINED_TAG} is already up to date."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New revision rev-${COMBINED_TAG} detected; rebuilding."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Enable Corepack and build frontend
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          corepack enable
+          cd webs
+          yarn install --immutable
+          yarn run build
+          cd ..
+          rm -rf static
+          cp -r webs/dist static
+
+      - name: Set up Go
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build Linux amd64 binary
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -tags=prod -ldflags="-s -w" -o build/sublinkPro-linux-amd64 .
+          ls -lh build/sublinkPro-linux-amd64
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push GHCR image
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          IMAGE: ghcr.io/hyphen-h/sublinkpro
+          COMBINED_TAG: ${{ steps.merge.outputs.combined_tag }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            -f release.Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/Hyphen-H/sublinkPro" \
+            --label "org.opencontainers.image.revision=${COMBINED_TAG}" \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:rev-${COMBINED_TAG}" \
+            --push .
