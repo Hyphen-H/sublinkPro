@@ -39,27 +39,29 @@ jobs:
           set -euo pipefail
           git remote add upstream https://github.com/ZeroDeng01/sublinkPro.git 2>/dev/null || \
             git remote set-url upstream https://github.com/ZeroDeng01/sublinkPro.git
-          git fetch --no-tags upstream main
+          git fetch --tags upstream main
           git fetch --no-tags origin feature/passkey
 
           UPSTREAM_SHA=$(git rev-parse upstream/main)
           PASSKEY_SHA=$(git rev-parse origin/feature/passkey)
+          LATEST_TAG=$(git describe --tags --abbrev=0 "$UPSTREAM_SHA" 2>/dev/null || echo "dev")
 
           git checkout --detach "$UPSTREAM_SHA"
           if [ -f models/user_passkey.go ]; then
             echo "Upstream main already includes Passkey support; building upstream main directly."
-            COMBINED_TAG="${UPSTREAM_SHA:0:12}"
+            APP_VERSION="${LATEST_TAG}"
+            COMBINED_TAG="${LATEST_TAG}-${UPSTREAM_SHA:0:8}"
           else
             echo "Merging origin/feature/passkey (${PASSKEY_SHA:0:12}) onto upstream/main (${UPSTREAM_SHA:0:12})..."
             git -c user.name="github-actions[bot]" \
                 -c user.email="github-actions[bot]@users.noreply.github.com" \
                 merge --no-edit "$PASSKEY_SHA"
-            COMBINED_TAG="${UPSTREAM_SHA:0:12}-${PASSKEY_SHA:0:12}"
+            APP_VERSION="${LATEST_TAG}-passkey"
+            COMBINED_TAG="${LATEST_TAG}-${UPSTREAM_SHA:0:8}-${PASSKEY_SHA:0:8}"
           fi
 
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "combined_tag=${COMBINED_TAG}" >> "$GITHUB_OUTPUT"
-          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
-          echo "passkey_sha=${PASSKEY_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -119,8 +121,11 @@ jobs:
 
       - name: Build Linux amd64 binary
         if: steps.check.outputs.should_build == 'true'
+        env:
+          APP_VERSION: ${{ steps.merge.outputs.app_version }}
         run: |
           set -euo pipefail
+          printf '%s\n' "${APP_VERSION}" > VERSION
           mkdir -p build
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -tags=prod -ldflags="-s -w" -o build/sublinkPro-linux-amd64 .
